@@ -2,7 +2,7 @@
 <html lang="fr">
 <head>
   <meta charset="utf-8">
-  <title>Huit · accès coopératif</title>
+  <title>Huit · croisement coopératif</title>
   <style>
     body { margin: 0; font: 16px/1.4 Palatino, "Palatino Linotype", serif; color: #1c1c1c; background: #f4f1ea; }
     main { display: grid; grid-template-columns: 1fr 320px; min-height: 100vh; }
@@ -17,11 +17,20 @@
     input { width: 100%; box-sizing: border-box; padding: 6px 8px; }
     button { padding: 8px 10px; background: #1c1c1c; color: #fbfaf6; border: 0; }
     .error { color: #9a3b2f; min-height: 1.2em; font-size: 14px; }
+    [hidden] { display: none !important; }
+    .traffic { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 0 0 16px; }
+    .signal { display: grid; gap: 2px; padding: 8px; border: 1px solid #ddd4c4; }
+    .signal strong::before {
+      content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 6px;
+      border-radius: 50%; background: #c0392b;
+    }
+    .signal[data-green="true"] strong::before { background: #1e8f4a; }
     .lamp { display: flex; gap: 10px; margin: 12px 0 20px; }
     .lamp span { width: 28px; height: 28px; border-radius: 50%; background: #d9d3c7; display: inline-block; }
     .lamp .on-red { background: #c0392b; }
     .lamp .on-green { background: #1e8f4a; }
     .robot { margin: 0 0 12px; }
+    .robot-optics { display: block; font-size: 14px; font-variant-numeric: tabular-nums; }
     .muted { color: #6d655a; font-size: 14px; }
   </style>
 </head>
@@ -29,9 +38,13 @@
 <main>
   <canvas id="track"></canvas>
   <aside>
-    <h1>Accès coopératif</h1>
+    <h1 id="mode-label">Croisement coopératif</h1>
     <p id="phase" class="muted">en attente du contrôleur</p>
-    <div class="lamp" aria-hidden="true">
+    <div id="traffic" class="traffic" hidden>
+      <div id="signal-a" class="signal"><span>Voie A · nord</span><strong>Rouge</strong></div>
+      <div id="signal-b" class="signal"><span>Voie B · sud</span><strong>Rouge</strong></div>
+    </div>
+    <div id="grant-lamps" class="lamp" aria-hidden="true">
       <span id="lamp-green"></span>
       <span id="lamp-red"></span>
     </div>
@@ -113,6 +126,21 @@ function draw() {
     ctx.stroke();
   }
 
+  if (scene.observe) {
+    const [startX, startY] = scene.loops[0].points.reduce((top, point) =>
+      point[1] > top[1] ? point : top);
+    ctx.beginPath();
+    ctx.arc(X(startX), Y(startY), 5 * devicePixelRatio, 0, Math.PI * 2);
+    ctx.strokeStyle = "#6d655a";
+    ctx.stroke();
+    ctx.fillStyle = "#6d655a";
+    ctx.font = `${14 * devicePixelRatio}px Palatino, serif`;
+    ctx.save();
+    ctx.textAlign = "right";
+    ctx.fillText("← Départ", X(startX) - 12 * devicePixelRatio, Y(startY) - 14 * devicePixelRatio);
+    ctx.restore();
+  }
+
   scene.robots.forEach((robot, index) => {
     const x = X(robot.x_mm);
     const y = Y(robot.y_mm);
@@ -148,19 +176,53 @@ function draw() {
 function paintLamps() {
   const phase = scene && scene.phase;
   const owner = phase && phase.green[0];
+  const traffic = phase?.mode === "feu_cooperatif";
   const label = document.getElementById("phase");
-  document.getElementById("lamp-green").className = owner ? "on-green" : "";
-  document.getElementById("lamp-red").className = owner ? "" : "on-red";
-  if (!phase) label.textContent = "Aucun droit · contrôleur absent";
-  else if (owner) label.textContent = owner + (phase.occupied_by ? " · passage en cours" : " · droit réservé");
-  else if (phase.phase === "all_red") label.textContent = "Rouge intégral · " + phase.reason;
-  else label.textContent = "Croisement libre · en attente d’une demande";
+  const modeNames = {
+    feu_cooperatif: "Feu coopératif",
+    peloton_virtuel: "Peloton virtuel",
+    acces_cooperatif: "Accès coopératif",
+  };
+  document.getElementById("mode-label").textContent = modeNames[phase?.mode] ?? "Croisement coopératif";
+  document.getElementById("traffic").hidden = !traffic;
+  document.getElementById("grant-lamps").hidden = traffic;
+
+  if (traffic) {
+    for (const [id, side] of [["signal-a", "nord"], ["signal-b", "sud"]]) {
+      const lamp = document.getElementById(id);
+      const green = phase.light === side;
+      lamp.dataset.green = green;
+      lamp.querySelector("strong").textContent = green ? "Vert" : "Rouge";
+    }
+    const next = phase.next_side === "nord" ? "A" : "B";
+    if (phase.light === "rouge") {
+      const timer = phase.remaining_s > 0 ? phase.remaining_s + " s min." : null;
+      const wait = phase.reason === "interphase" ? "prochaine voie " + next : phase.reason;
+      label.textContent = ["Rouge intégral", timer, wait].filter(Boolean).join(" · ");
+    } else {
+      label.textContent = "Vert dans la voie " + (phase.light === "nord" ? "A" : "B")
+        + " · " + phase.remaining_s + " s" + (owner ? " · " + owner + " autorisé" : "");
+    }
+  } else {
+    document.getElementById("lamp-green").className = owner ? "on-green" : "";
+    document.getElementById("lamp-red").className = owner ? "" : "on-red";
+    if (!phase) label.textContent = "Aucun droit · contrôleur absent";
+    else if (owner) label.textContent = owner + (phase.occupied_by ? " · passage en cours" : " · droit réservé");
+    else if (phase.phase === "all_red") label.textContent = "Rouge intégral · " + phase.reason;
+    else label.textContent = "Croisement libre · en attente d’une demande";
+  }
+  if (phase?.pending_mode) label.textContent += " · changement de mode en attente";
 }
 
 function paintRobots() {
   const root = document.getElementById("robots");
   root.replaceChildren();
   if (!scene) return;
+  const phase = scene.phase;
+  const queue = phase?.mode === "acces_cooperatif"
+    ? (phase.presence ?? []).filter(entry => entry.passage === "approche"
+        && entry.id !== phase.owner && !phase.blocked?.includes(entry.id)).map(entry => entry.id)
+    : [];
   for (const robot of scene.robots) {
     const block = document.createElement("p");
     block.className = "robot";
@@ -170,6 +232,29 @@ function paintRobots() {
       ? ""
       : " · capteur " + Math.round(robot.sensor_mm) + " mm" + (robot.leader_id ? " → " + robot.leader_id : "");
     block.textContent = robot.id + " · " + robot.zone + " · " + robot.passage + " · " + motion + sensor;
+    if (Number.isFinite(robot.distance_to_center_mm)) {
+      const row = document.createElement("span");
+      row.className = "robot-optics";
+      const leader = scene.phase?.leaders?.[robot.id];
+      const position = queue.indexOf(robot.id);
+      row.textContent = Math.round(robot.distance_to_center_mm) + " mm du centre"
+        + (leader ? " · suit " + leader.id + " à " + Math.round(leader.gap_mm) + " mm" : "")
+        + (position >= 0 ? " · attente n°" + (position + 1) : "");
+      block.appendChild(row);
+    }
+    if (scene.observe) {
+      const optics = document.createElement("span");
+      optics.className = "robot-optics";
+      const reflection = Number.isFinite(robot.reflection) ? robot.reflection + " %" : "—";
+      optics.textContent = "Réflexion S1 " + reflection;
+      block.appendChild(optics);
+      if (phase?.blocked?.includes(robot.id)) {
+        const warning = document.createElement("span");
+        warning.className = "robot-optics error";
+        warning.textContent = "Mise à jour des scripts EV3 requise pour ce mode";
+        block.appendChild(warning);
+      }
+    }
     root.appendChild(block);
   }
 }

@@ -7,21 +7,18 @@ class RobotLineFollower:
         self,
         robot,
         speed=200,
-        setpoint=50,
-        period_ms=5,
-        kp=1.0,
-        ki=0.85,
+        setpoint=None,
+        period_ms=10,
+        kp=0.65,
+        ki=0.0,
         kd=0.0175,
-        # kp=2.0,
-        # ki=1.8,
-        # kd=0.35,
         max_steering=300,
         integral_limit=100,
         derivative_filter=0.15,
     ):
         self.robot = robot
         self.speed = speed
-        self.setpoint = setpoint
+        self.setpoint = robot.sensor.reflection_threshold if setpoint is None else setpoint
         self.period_ms = period_ms
         self.kp = kp
         self.ki = ki
@@ -37,6 +34,8 @@ class RobotLineFollower:
     def _command(self, speed, steering):
         if self.intersection is not None:
             speed = self.intersection.limit(speed)
+            if self.intersection.holding:
+                steering = 0
         if speed == 0:
             self.robot.drive.stop()
         else:
@@ -54,23 +53,23 @@ class RobotLineFollower:
     def run_bang_bang(self, filename="bang_bang.csv"):
         log = self._open_log(filename, "bang_bang")
         watch = StopWatch()
-        threshold = self.robot.sensor.reflection_threshold
 
         try:
             while True:
+                current_time = watch.time()
                 pressed = self.robot.ev3.buttons.pressed()
                 if Button.CENTER in pressed:
                     break
                 reflection = self.robot.sensor.getReflection()
                 error = reflection - self.setpoint
-                steering = -self.max_steering if reflection <= threshold else self.max_steering
+                steering = -self.max_steering if error < 0 else self.max_steering
                 self._command(self.speed, steering)
                 self.robot.note_command()
                 self.robot.update_localization("odometry", reflection=reflection)
                 log.write("{0},{1},{2},0,0,{3},bang_bang\n".format(
                     watch.time(), reflection, error, steering
                 ))
-                wait(self.period_ms)
+                wait(max(0, self.period_ms - (watch.time() - current_time)))
         finally:
             self.robot.drive.stop()
             if self.intersection is not None:
@@ -87,7 +86,7 @@ class RobotLineFollower:
         log = self._open_log(filename, "pid")
         watch = StopWatch()
         integral = 0
-        previous_error = 0
+        previous_error = None
         previous_time = watch.time()
         filtered_derivative = 0
         if target_distance_mm is not None:
@@ -97,6 +96,7 @@ class RobotLineFollower:
 
         try:
             while True:
+                current_time = watch.time()
                 pressed = self.robot.ev3.buttons.pressed()
                 if Button.CENTER in pressed:
                     break
@@ -107,9 +107,8 @@ class RobotLineFollower:
                     break
                 reflection = self.robot.sensor.getReflection()
                 error = reflection - self.setpoint
-                current_time = watch.time()
                 dt = max(current_time - previous_time, 1) / 1000.0
-                raw_derivative = (error - previous_error) / dt
+                raw_derivative = 0.0 if previous_error is None else (error - previous_error) / dt
                 filtered_derivative = (
                     self.derivative_filter * raw_derivative
                     + (1 - self.derivative_filter) * filtered_derivative
@@ -140,7 +139,7 @@ class RobotLineFollower:
                 log.write("{0},{1},{2},{3},{4},{5},pid\n".format(
                     watch.time(), reflection, error, integral, derivative, steering
                 ))
-                wait(self.period_ms)
+                wait(max(0, self.period_ms - (watch.time() - current_time)))
         finally:
             self.robot.drive.stop()
             if self.intersection is not None:

@@ -2,9 +2,9 @@
     {
         "id": "tab_intersection",
         "type": "tab",
-        "label": "Accès coopératif",
+        "label": "Modes du croisement",
         "disabled": false,
-        "info": "Un seul droit à la fois. Le robot le plus proche parmi les demandes fraîches reçoit le droit. La réservation est conservée jusqu'à la libération. Un robot muet qui détient le droit bloque les nouvelles entrées."
+        "info": "Cliquer sur un bouton pour sélectionner le mode. A = nord, B = sud. Vert 12 s, rouge au moins 2 s et jusqu’à la libération. Un changement attend la fin de la réservation. En accès coopératif, le robot le plus proche obtient le droit, quel que soit son côté."
     },
     {
         "id": "broker_local",
@@ -79,19 +79,21 @@
         "id": "fn_light",
         "type": "function",
         "z": "tab_intersection",
-        "name": "Réserver le croisement",
-        "func": "const now = Date.now();\nconst timeout = 1000;\nconst states = context.get(\"states\") || {};\nlet owner = context.get(\"owner\") || null;\n\n// Le tick décide entre toutes les demandes reçues depuis le cycle précédent.\nif (msg.topic !== \"tick\") {\n    const state = msg.payload;\n    const topic = /^robots\\/([A-Z0-9_-]{1,16})\\/state$/.exec(msg.topic);\n    if (msg.retain || !topic || !state || topic[1] !== state.id ||\n        ![\"ligne\", \"approche\", \"engage\", \"libere\"].includes(state.passage) ||\n        !Number.isFinite(state.distance_to_conflict_mm) ||\n        state.distance_to_conflict_mm < 0) return null;\n\n    const session = state.simulation_session;\n    if (typeof session === \"string\" && session !== context.get(\"simulation_session\")) {\n        // Une nouvelle simulation remplace la précédente. Les EV3 restent réservés.\n        for (const [id, previous] of Object.entries(states)) {\n            // progress_mm identifie aussi les simulateurs lancés avant cet ajout.\n            const legacySim = previous.name === \"huit\" && Number.isFinite(previous.progress_mm);\n            if (typeof previous.simulation_session !== \"string\" && !legacySim) continue;\n            delete states[id];\n            if (owner === id) {\n                owner = null;\n                context.set(\"owner\", null);\n            }\n        }\n        context.set(\"simulation_session\", session);\n    }\n\n    states[state.id] = { ...state, received: now };\n    context.set(\"states\", states);\n    if (state.id === owner && state.passage === \"libere\") context.set(\"owner\", null);\n    return null;\n}\n\nconst robots = Object.values(states);\nconst engaged = robots.filter(robot => robot.passage === \"engage\");\nconst starting = now - context.get(\"started\") < 1200;\nif (!owner && engaged.length === 1) owner = engaged[0].id;\nconst conflict = engaged.some(robot => robot.id !== owner);\n\nif (!starting && !conflict && !owner) {\n    const waiting = robots.filter(robot =>\n        robot.passage === \"approche\" && now - robot.received < timeout);\n    waiting.sort((a, b) =>\n        a.distance_to_conflict_mm - b.distance_to_conflict_mm || a.id.localeCompare(b.id));\n    if (waiting.length) owner = waiting[0].id;\n}\ncontext.set(\"owner\", owner);\n\nconst staleOwner = owner && now - states[owner].received >= timeout;\nconst allRed = starting || conflict || staleOwner;\nconst phase = allRed ? \"all_red\" : engaged.length ? \"occupied\" : owner ? \"reserved\" : \"open\";\nmsg.payload = {\n    mode: \"acces_cooperatif\",\n    phase,\n    green: owner && !allRed ? [owner] : [],\n    occupied_by: engaged.length === 1 ? engaged[0].id : null,\n    owner,\n    reason: starting ? \"demarrage\" : conflict ? \"conflit\" : staleOwner ? \"robot muet\" : null\n};\nnode.status({ fill: allRed ? \"red\" : owner ? \"yellow\" : \"green\", shape: \"dot\",\n    text: phase + (owner ? \" · \" + owner : \"\") });\nreturn msg;\n",
-        "outputs": 1,
+        "name": "Décider du droit de passage",
+        "func": "const now = Date.now();\nconst TIMEOUT_MS = 1000;\nconst STORAGE_MM = 480;\nconst BEFORE_STORAGE_STOP_MM = 520;\nconst BEFORE_STORAGE_GRANT_MM = 550;\nconst GREEN_MS = 12000;\nconst RED_MS = 2000;\nconst GRANT_EXPIRY_MS = 950;\nconst robots = context.get(\"robots\");\nlet owner = context.get(\"owner\");\nlet mode = context.get(\"mode\");\nlet pending = context.get(\"pending\");\nlet signal = context.get(\"signal\");\n\nif (msg.topic === \"mode\") {\n    if (![\"peloton_virtuel\", \"feu_cooperatif\", \"acces_cooperatif\"].includes(msg.payload)) return null;\n    pending = msg.payload === mode ? null : msg.payload;\n    context.set(\"pending\", pending);\n    msg.topic = \"tick\";\n}\n\nif (msg.topic !== \"tick\") {\n    const robot = msg.payload;\n    const topic = /^robots\\/([A-Z0-9_-]{1,16})\\/state$/.exec(msg.topic);\n    if (msg.retain || !topic || !robot || topic[1] !== robot.id ||\n        ![\"ligne\", \"approche\", \"engage\", \"libere\"].includes(robot.passage) ||\n        !Number.isFinite(robot.distance_to_center_mm) || robot.distance_to_center_mm < 0 ||\n        !Number.isFinite(robot.speed_mm_s) || robot.speed_mm_s < 0) return null;\n    if (robot.passage === \"approche\" && ![\"nord\", \"sud\"].includes(robot.side)) return null;\n\n    const previous = robots[robot.id];\n    if (previous && robot.sample_ms != null && previous.sample_ms === robot.sample_ms) return null;\n    robots[robot.id] = { ...robot, received: now };\n    context.set(\"robots\", robots);\n    if (robot.id === owner && robot.passage === \"libere\") context.set(\"owner\", null);\n    return null;\n}\n\nconst fresh = Object.values(robots).filter(robot => now - robot.received < TIMEOUT_MS);\nconst occupied = fresh.filter(robot => robot.passage === \"engage\");\nconst waiting = fresh.filter(robot => robot.passage === \"approche\");\nconst nearestFirst = (a, b) => a.distance_to_center_mm - b.distance_to_center_mm\n    || a.id.localeCompare(b.id);\nwaiting.sort(nearestFirst);\n\n// Garder une réservation jusqu'à la sortie ou à l'expiration d'un droit inutilisé.\nif (!owner && occupied.length === 1) owner = occupied[0].id;\nconst starting = now - context.get(\"started\") < 1200;\nconst conflict = occupied.some(robot => robot.id !== owner);\nif (pending && !owner && !occupied.length) {\n    mode = pending;\n    pending = null;\n    signal = { side: \"nord\", red: true, since: now };\n}\nconst traffic = mode === \"feu_cooperatif\";\nconst platoon = mode === \"peloton_virtuel\";\nconst supportsMode = robot => platoon || (Array.isArray(robot.supported_modes)\n    && robot.supported_modes.includes(mode));\nconst blocked = fresh.filter(robot => !supportsMode(robot)).map(robot => robot.id);\nconst grantDistance = platoon ? STORAGE_MM : BEFORE_STORAGE_GRANT_MM;\nif (traffic) {\n    if (!signal.red && now - signal.since >= GREEN_MS) {\n        const nextSide = signal.side === \"nord\" ? \"sud\" : \"nord\";\n        signal = { side: nextSide, red: true, since: now };\n    }\n    const holder = owner && robots[owner];\n    // Le droit n'a pas été utilisé si le robot publie encore en amont,\n    // après la fin de validité de son dernier vert.\n    if (signal.red && holder && holder.passage === \"approche\" &&\n        holder.distance_to_center_mm >= BEFORE_STORAGE_STOP_MM &&\n        holder.received - signal.since >= GRANT_EXPIRY_MS &&\n        now - holder.received < TIMEOUT_MS) owner = null;\n    if (signal.red && !owner && !occupied.length && !pending && now - signal.since >= RED_MS) {\n        signal = { side: signal.side, red: false, since: now };\n    }\n}\n\nconst silent = owner && now - robots[owner].received >= TIMEOUT_MS;\nif (!owner && !starting && !conflict && !pending && !(traffic && signal.red)) {\n    const next = waiting.find(robot => supportsMode(robot)\n        && robot.distance_to_center_mm <= grantDistance\n        && (!traffic || robot.side === signal.side));\n    if (next) owner = next.id;\n}\ncontext.set(\"owner\", owner);\ncontext.set(\"mode\", mode);\ncontext.set(\"pending\", pending);\ncontext.set(\"signal\", signal);\n\nconst line = platoon ? [...waiting, ...occupied.filter(robot => robot.zone !== \"sortie\")].sort(nearestFirst) : [];\nconst leaders = {};\nconst previousBySide = {};\nfor (const robot of line) {\n    if (!robot.side) continue;\n    const previous = previousBySide[robot.side];\n    if (robot.passage === \"approche\" && previous) {\n        leaders[robot.id] = {\n            id: previous.id,\n            gap_mm: robot.distance_to_center_mm - previous.distance_to_center_mm,\n            speed_mm_s: previous.speed_mm_s\n        };\n    }\n    previousBySide[robot.side] = robot;\n}\n\nconst reason = conflict ? \"conflit\" : silent ? \"robot muet\" : starting ? \"demarrage\"\n    : traffic && signal.red ? (owner ? \"attente sortie\" : \"interphase\") : null;\nconst light = traffic ? (reason ? \"rouge\" : signal.side) : null;\nconst remaining_s = traffic ? Math.max(0, Math.ceil(\n    ((signal.red ? RED_MS : GREEN_MS) - (now - signal.since)) / 1000)) : null;\nmsg.payload = {\n    mode,\n    pending_mode: pending,\n    blocked,\n    light,\n    remaining_s,\n    next_side: traffic && signal.red ? signal.side : null,\n    stop_radius_mm: platoon ? 310 : BEFORE_STORAGE_STOP_MM,\n    phase: reason ? \"all_red\" : occupied.length ? \"occupied\" : owner ? \"reserved\" : \"open\",\n    green: owner && !reason ? [owner] : [],\n    owner,\n    occupied_by: occupied.length === 1 ? occupied[0].id : null,\n    reason,\n    presence: [...waiting, ...occupied].sort(nearestFirst).map(robot => ({\n        id: robot.id,\n        side: robot.side,\n        distance_to_center_mm: robot.distance_to_center_mm,\n        passage: robot.passage\n    })),\n    leaders\n};\nconst signals = { nord: \"Vert A\", sud: \"Vert B\", rouge: \"Rouge intégral\" };\nconst status = traffic ? signals[light] + \" · \" + remaining_s + \" s\"\n    : (platoon ? \"Peloton\" : \"Accès coopératif\") + \" · \" + msg.payload.phase;\nnode.status({ fill: reason ? \"red\" : owner ? \"yellow\" : \"green\", shape: \"dot\",\n    text: status + (pending ? \" · changement en attente\" : \"\") });\n\nconst key = JSON.stringify([mode, pending, light, remaining_s, reason, owner,\n    msg.payload.occupied_by, msg.payload.presence.map(robot => robot.id), blocked]);\nconst debug = key === context.get(\"debug\") ? null : { topic: status, payload: msg.payload };\ncontext.set(\"debug\", key);\nreturn [msg, debug];",
+        "outputs": 2,
         "timeout": 0,
         "noerr": 0,
-        "initialize": "context.set(\"states\", {});\ncontext.set(\"owner\", null);\ncontext.set(\"started\", Date.now());\ncontext.set(\"simulation_session\", null);",
+        "initialize": "context.set(\"robots\", {});\ncontext.set(\"owner\", null);\ncontext.set(\"started\", Date.now());\ncontext.set(\"mode\", \"feu_cooperatif\");\ncontext.set(\"pending\", null);\ncontext.set(\"signal\", { side: \"nord\", red: true, since: Date.now() });\ncontext.set(\"debug\", null);",
         "finalize": "",
         "libs": [],
         "x": 450,
         "y": 180,
         "wires": [
             [
-                "mqtt_phase",
+                "mqtt_phase"
+            ],
+            [
                 "dbg_phase"
             ]
         ]
@@ -118,8 +120,8 @@
         "id": "dbg_phase",
         "type": "debug",
         "z": "tab_intersection",
-        "name": "phase",
-        "active": false,
+        "name": "Mode, feux et droit de passage",
+        "active": true,
         "tosidebar": true,
         "console": false,
         "tostatus": false,
@@ -145,7 +147,94 @@
         "rh": 0,
         "inputs": 0,
         "x": 190,
+        "y": 120,
+        "wires": [
+            [
+                "fn_light"
+            ]
+        ]
+    },
+    {
+        "id": "mode_feu_cooperatif",
+        "type": "inject",
+        "z": "tab_intersection",
+        "name": "Activer le feu coopératif",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "mode",
+        "payload": "feu_cooperatif",
+        "payloadType": "str",
+        "x": 190,
         "y": 240,
+        "wires": [
+            [
+                "fn_light"
+            ]
+        ]
+    },
+    {
+        "id": "mode_peloton_virtuel",
+        "type": "inject",
+        "z": "tab_intersection",
+        "name": "Activer le peloton virtuel",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "mode",
+        "payload": "peloton_virtuel",
+        "payloadType": "str",
+        "x": 190,
+        "y": 300,
+        "wires": [
+            [
+                "fn_light"
+            ]
+        ]
+    },
+    {
+        "id": "mode_acces_cooperatif",
+        "type": "inject",
+        "z": "tab_intersection",
+        "name": "Activer l’accès coopératif",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "mode",
+        "payload": "acces_cooperatif",
+        "payloadType": "str",
+        "x": 190,
+        "y": 360,
         "wires": [
             [
                 "fn_light"

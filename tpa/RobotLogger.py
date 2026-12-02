@@ -14,7 +14,7 @@ FIELDS = (
     "kalman_heading_deg", "kalman_gain", "innovation_deg",
     "x_kalman_mm", "y_kalman_mm",
     "left_angle_deg", "right_angle_deg",
-    "reflection",
+    "reflection", "surface",
 )
 
 

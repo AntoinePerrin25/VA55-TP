@@ -14,7 +14,8 @@ from pathlib import Path
 
 CONFLICT_RADIUS_MM = 220.0
 STORAGE_RADIUS_MM = 480.0
-STOP_RADIUS_MM = 560.0
+STOP_RADIUS_MM = 310.0
+BEFORE_STORAGE_STOP_RADIUS_MM = 520.0
 CLEAR_RADIUS_MM = 320.0
 SAMPLE_MM = 20.0
 CRUISE_MM_S = 200.0
@@ -24,6 +25,7 @@ MIN_CROSSING_GAP = 40
 @dataclass(frozen=True)
 class Gate:
     stop_s: float
+    before_storage_stop_s: float
     storage_entry_s: float
     entry_s: float
     exit_s: float
@@ -260,9 +262,12 @@ def _mark_gates(
         storage_entry = entry
         while storage_entry > previous and distance[storage_entry - 1] <= STORAGE_RADIUS_MM:
             storage_entry -= 1
-        stop = storage_entry
+        stop = entry
         while stop > previous and distance[stop] < STOP_RADIUS_MM:
             stop -= 1
+        before_storage_stop = storage_entry
+        while before_storage_stop > previous and distance[before_storage_stop] < BEFORE_STORAGE_STOP_RADIUS_MM:
+            before_storage_stop -= 1
         clear = exit_index
         while distance[clear] < CLEAR_RADIUS_MM:
             clear += 1
@@ -274,13 +279,14 @@ def _mark_gates(
             storage_exit += 1
         gate = Gate(
             stop_s=samples[stop][2],
+            before_storage_stop_s=samples[before_storage_stop][2],
             storage_entry_s=samples[storage_entry][2],
             entry_s=samples[entry][2],
             exit_s=samples[exit_index][2],
             clear_s=samples[clear][2],
             storage_exit_s=samples[min(storage_exit, len(samples) - 1)][2],
         )
-        if not (0 < gate.stop_s < gate.storage_entry_s < gate.entry_s < gate.exit_s
+        if not (0 < gate.before_storage_stop_s < gate.storage_entry_s < gate.stop_s < gate.entry_s < gate.exit_s
                 < gate.clear_s < gate.storage_exit_s < length):
             raise ValueError(f"passage invalide: {gate}")
         gates.append(gate)

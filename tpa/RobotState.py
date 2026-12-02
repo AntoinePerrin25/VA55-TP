@@ -140,6 +140,7 @@ class RobotState:
         self._lap_heading_max = 0.0
         self._screen_ms = 0
         self.history = []
+        self.surface = None
         self.poses = {
             "command": (0.0, 0.0, 0.0),
             "odometry": (0.0, 0.0, 0.0),
@@ -189,6 +190,8 @@ class RobotState:
         self._note_lap(distance)
         self.pose = self.poses[mode] if mode in self.poses else self.poses["kalman"]
         left_angle, right_angle = self.drive.wheel_angles()
+        if not force and reflection is not None:
+            self.surface = self.sensor.surface(reflection)
         row = {
             "time_s": now / 1000.0,
             "dt_s": dt,
@@ -217,6 +220,7 @@ class RobotState:
             "left_angle_deg": left_angle,
             "right_angle_deg": right_angle,
             "reflection": reflection,
+            "surface": self.surface,
         }
         self.history.append(row)
         self.logger.log(row)

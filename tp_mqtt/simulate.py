@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,10 +33,12 @@ PHASE_TIMEOUT_S = 0.75
 
 
 class Robot:
-    def __init__(self, robot_id: str, loop, s: float, cruise: float = CRUISE_MM_S):
+    def __init__(self, robot_id: str, loop, s: float, center, cruise: float = CRUISE_MM_S):
         self.robot_id = robot_id
         self.loop = loop
         self.s = s % loop.length
+        self.center = center
+        self.side = None
         self.cruise = cruise
         self.speed = cruise
         self.lap = 1
@@ -43,32 +46,41 @@ class Robot:
         self.leader_id = None
         self.passage = "ligne"
 
-    def distance_to_stop(self) -> float:
-        return (self.loop.next_gate(self.s).stop_s - self.s) % self.loop.length
+    def distance_to_stop(self, before_storage=False) -> float:
+        gate = self.loop.next_gate(self.s)
+        stop_s = gate.before_storage_stop_s if before_storage else gate.stop_s
+        distance = stop_s - self.s
+        if before_storage and gate.before_storage_stop_s <= self.s <= gate.stop_s:
+            return 0.0
+        return distance % self.loop.length
 
-    def advance(self, dt: float, permitted: bool, speed_cap: float, max_step: float) -> None:
+    def advance(self, dt: float, permitted: bool, speed_cap: float, max_step: float, before_storage=False) -> None:
         step = min(speed_cap * dt, max_step)
         gate = self.loop.next_gate(self.s)
         if self.passage == "engage":
             if self.s + step >= gate.clear_s:
                 self.passage = "libere"
-        elif self.distance_to_stop() <= step:
+        elif self.distance_to_stop(before_storage) <= step:
             if permitted:
                 self.passage = "engage"
             else:
-                step = self.distance_to_stop()
+                step = self.distance_to_stop(before_storage)
         self.s += step
         if self.s >= self.loop.length:
             self.s %= self.loop.length
             self.lap += 1
         self.speed = step / dt
 
-    def snapshot(self) -> dict:
+    def snapshot(self, before_storage=False) -> dict:
         x, y, heading = self.loop.pose(self.s)
         zone = self.loop.zone(self.s)
         passage = self.passage
-        if passage != "engage" and self.distance_to_stop() <= REQUEST_BEFORE_STOP_MM:
+        if passage != "engage" and self.distance_to_stop(before_storage) <= REQUEST_BEFORE_STOP_MM:
             passage = "approche"
+        if passage == "approche" and self.side is None:
+            self.side = "nord" if y >= self.center[1] else "sud"
+        elif passage in ("ligne", "libere"):
+            self.side = None
         return {
             "id": self.robot_id,
             "lane": self.loop.lane,
@@ -79,6 +91,9 @@ class Robot:
             "speed_mm_s": round(self.speed, 1),
             "zone": zone,
             "passage": passage,
+            "supported_modes": ["peloton_virtuel", "feu_cooperatif", "acces_cooperatif"],
+            "side": self.side,
+            "distance_to_center_mm": round(math.hypot(x - self.center[0], y - self.center[1]), 1),
             "distance_to_conflict_mm": round(self.loop.distance_to_conflict(self.s), 1),
             "progress_mm": round(self.s, 1),
             "lap": self.lap,
@@ -111,7 +126,7 @@ def _speed_cap(robot: Robot, leader: Robot | None, gap: float) -> float:
     return max(0.0, min(robot.cruise, capped))
 
 
-def _step(robots: list[Robot], dt: float, green: list[str]) -> None:
+def _step(robots: list[Robot], dt: float, green: list[str], before_storage=False) -> None:
     plans = []
     for robot in robots:
         leader, gap = _ahead(robot, robots)
@@ -120,7 +135,7 @@ def _step(robots: list[Robot], dt: float, green: list[str]) -> None:
         room = robot.loop.length if leader is None else max(0.0, gap - FOLLOW_GAP_MM)
         plans.append((robot, _speed_cap(robot, leader, gap), room))
     for robot, cap, room in plans:
-        robot.advance(dt, robot.robot_id in green, cap, room)
+        robot.advance(dt, robot.robot_id in green, cap, room, before_storage)
 
 
 class Scene:
@@ -129,8 +144,8 @@ class Scene:
         self.observe = observe
         track = circuit.loops[0]
         self.robots = [] if observe else [
-            Robot("A", track, 0.0),
-            Robot("B", track, track.length / 2.0),
+            Robot("A", track, 0.0, circuit.center),
+            Robot("B", track, track.length / 2.0, circuit.center),
         ]
         self.phase = None
         self.phase_at = 0.0
@@ -158,8 +173,9 @@ class Scene:
                 now = time.monotonic()
                 return [state for seen, state in self.telemetry.values() if now - seen < 2.0]
             phase = self.current_phase()
-            _step(self.robots, dt, phase["green"] if phase else [])
-            return [robot.snapshot() for robot in self.robots]
+            before_storage = phase is None or phase["mode"] != "peloton_virtuel"
+            _step(self.robots, dt, phase["green"] if phase else [], before_storage)
+            return [robot.snapshot(before_storage) for robot in self.robots]
 
     def add_robot(self, cruise: float) -> dict:
         if self.observe:
@@ -173,7 +189,7 @@ class Scene:
             position = _spawn_s(self.robots, track)
             if position is None:
                 raise RuntimeError("plus de place sur le huit")
-            robot = Robot(_next_id(self.robots), track, position, cruise)
+            robot = Robot(_next_id(self.robots), track, position, self.circuit.center, cruise)
             self.robots.append(robot)
             return robot.snapshot()
 
@@ -184,7 +200,7 @@ class Scene:
             "time_s": round(time.monotonic() - self.started, 2),
             "phase": phase,
             "observe": self.observe,
-            "stop_radius_mm": STOP_RADIUS_MM,
+            "stop_radius_mm": phase.get("stop_radius_mm", STOP_RADIUS_MM) if phase else STOP_RADIUS_MM,
             "center": [round(self.circuit.center[0], 1), round(self.circuit.center[1], 1)],
             "conflict_radius_mm": self.circuit.conflict_radius_mm,
             "storage_radius_mm": self.circuit.storage_radius_mm,
@@ -302,7 +318,7 @@ def listen(scene: Scene, broker: str, port: int) -> mqtt.Client:
             return
         if message.topic == PHASE_TOPIC:
             green = payload.get("green")
-            if payload.get("mode") == "acces_cooperatif" and isinstance(green, list) and len(green) <= 1:
+            if payload.get("mode") in ("acces_cooperatif", "peloton_virtuel", "feu_cooperatif") and isinstance(green, list) and len(green) <= 1:
                 scene.set_phase(payload)
         elif scene.observe and payload.get("id"):
             pose = ("x_mm", "y_mm", "heading_deg")
